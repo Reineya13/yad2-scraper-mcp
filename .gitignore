@@ -1,0 +1,7 @@
+.idea
+dist
+node_modules
+coverage
+.playwright-mcp.DS_Store
+out/
+.env*

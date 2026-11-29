@@ -1,0 +1,309 @@
+import subprocess
+import json
+import os
+import re
+import time
+import threading
+import queue
+import urllib.request
+import sys
+from pathlib import Path
+
+# ==== הוראות למחשב החדש: שנה את השורות האלה ====
+# 1. MCP_SERVER_PATH - איפה שקובץ ה-dist/index.js נמצא אצלך (אם התקנת את yad2-mcp)
+# 2. UPLOAD_CWD - איפה שהפרויקט madlan_scrape נמצא אצלך (חייב להכיל את upload.js ואת .env.local)
+MCP_SERVER_PATH = "/absolute/path/to/yad2-mcp/dist/index.js"
+UPLOAD_CWD = "/Users/YOUR_USERNAME/madlan_scrape" 
+# ================================================
+
+TARGETS_URL = "https://api.my-atlas.co.il/api/v1/yad2/targets"
+BATCH_SIZE = 200
+NUM_WORKERS = 4
+OUT_DIR = f"out/{time.strftime('%Y-%m-%d')}"
+
+# ==== פיצול ערים ====
+# 0 = מחשב ראשון (שלך), 1 = מחשב שני (של החבר)
+# אם אתה מריץ במחשב הראשון, השאר 0. אם במחשב השני, שנה ל-1.
+MACHINE_ID = 0 
+# ====================
+
+def load_env():
+    env_file = Path(UPLOAD_CWD) / ".env.local"
+    if not env_file.exists():
+        print(f"⚠️  לא נמצא {env_file}, ממשיך בלי משתני סביבה")
+        return
+    for line in env_file.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        os.environ[key.strip()] = val.strip().strip('"').strip("'")
+    print(f"✔ נטענו משתני סביבה מ-{env_file}")
+
+def get_targets(city_code):
+    token = os.environ.get("MADLAN_INGEST_TOKEN", "")
+    req = urllib.request.Request(TARGETS_URL, headers={"x-ingest-token": token})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = json.loads(r.read())
+        cities = data.get("data", {}).get("cities", [])
+        for c in cities:
+            if str(c.get("city_code")) == str(city_code):
+                if c.get("full_due") is True and isinstance(c.get("known_prices"), dict):
+                    known = set(c["known_prices"].keys())
+                else:
+                    known = set(c.get("known_ids", []))
+                need = set(c.get("need_detail", []))
+                return known, need
+        return set(), set()
+    except Exception as e:
+        print(f"  ⚠️ לא הצלחתי לקרוא targets: {e}")
+        return set(), set()
+
+class MCPClient:
+    def __init__(self, node_script_path):
+        self.proc = subprocess.Popen(
+            ["node", node_script_path],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, bufsize=1
+        )
+        self._id = 0
+        self._initialize()
+
+    def _send(self, method, params=None):
+        self._id += 1
+        req = {"jsonrpc": "2.0", "id": self._id, "method": method}
+        if params:
+            req["params"] = params
+        self.proc.stdin.write(json.dumps(req) + "\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            raise RuntimeError("server closed connection")
+        return json.loads(line)
+
+    def _initialize(self):
+        self._send("initialize", {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "yad2-scraper", "version": "0.1.0"}
+        })
+        self.proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        self.proc.stdin.flush()
+
+    def call_tool(self, name, arguments):
+        resp = self._send("tools/call", {"name": name, "arguments": arguments})
+        if "error" in resp:
+            raise RuntimeError(f"tool error: {resp['error']}")
+        result = resp.get("result", {})
+        return result.get("structuredContent", result)
+
+    def close(self):
+        self.proc.terminate()
+
+def enrich_listing(client, listing):
+    token = listing.get("token")
+    if not token:
+        return listing
+    if not listing.get("_needs_enrich", True):
+        listing.pop("_needs_enrich", None)
+        return listing
+
+    try:
+        detail = client.call_tool("get_listing", {"token": token})
+        if detail.get("description"):
+            listing["description"] = detail["description"]
+        if detail.get("tags"):
+            listing["tags"] = detail["tags"]
+        for key in ("contactName", "contactPhone"):
+            if not listing.get(key) and detail.get(key):
+                listing[key] = detail[key]
+    except Exception as e:
+        print(f"  get_listing נכשל עבור {token}: {e}")
+
+    listing.pop("_needs_enrich", None)
+    return listing
+
+def flush_batch(listings, batch_num, city_code):
+    if not listings:
+        return
+    for l in listings:
+        l.pop("_needs_enrich", None)
+    os.makedirs(OUT_DIR, exist_ok=True)
+    batch_file = os.path.join(OUT_DIR, f"yad2_city{city_code}_batch_{batch_num:04d}.json")
+    with open(batch_file, "w", encoding="utf-8") as f:
+        json.dump({
+            "source": "yad2",
+            "city_code": city_code,
+            "batch": batch_num,
+            "scraped_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "listings": listings,
+        }, f, ensure_ascii=False, indent=2)
+    print(f"\n=== שולח batch {batch_num} (עיר {city_code}): {len(listings)} מודעות ===")
+    result = subprocess.run(
+        ["node", "src/upload.js", batch_file],
+        cwd=UPLOAD_CWD,
+        capture_output=True, text=True,
+        env=os.environ,
+    )
+    print(result.stdout)
+    if result.returncode != 0:
+        print(f"שגיאה בהעלאה: {result.stderr}")
+
+def get_city_codes(client):
+    codes = set()
+    token = os.environ.get("MADLAN_INGEST_TOKEN", "")
+    req = urllib.request.Request(TARGETS_URL, headers={"x-ingest-token": token})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = json.loads(r.read())
+        cities = data.get("data", {}).get("cities", [])
+        for c in cities:
+            if c.get("city_code"):
+                codes.add(str(c["city_code"]))
+        print(f"  נטענו {len(codes)} ערים מ-Atlas")
+    except Exception as e:
+        print(f"  ⚠️ לא הצלחתי לקרוא מ-Atlas: {e}")
+
+    try:
+        cities_data = client.call_tool("list_city_codes", {})
+        text = ""
+        if isinstance(cities_data, dict) and "content" in cities_data:
+            text = "\n".join(c.get("text", "") for c in cities_data["content"] if c.get("type") == "text")
+        for line in text.splitlines():
+            m = re.match(r"^\s*(\d{3,5})\s+\S", line)
+            if m:
+                codes.add(m.group(1))
+        print(f"  סה\"כ {len(codes)} ערים (Atlas + MCP)")
+    except Exception as e:
+        print(f"  ⚠️ לא הצלחתי לקרוא מ-MCP: {e}")
+
+    return list(codes)
+
+def worker(worker_id, task_queue, result_queue, mcp_path):
+    client = MCPClient(mcp_path)
+    while True:
+        task = task_queue.get()
+        if task is None:
+            break
+        page, listings = task
+        need = sum(1 for l in listings if l.get("_needs_enrich"))
+        print(f"[worker {worker_id}] עמוד {page}, {len(listings)} מודעות ({need} להעשרה)")
+        enriched = []
+        for l in listings:
+            enriched.append(enrich_listing(client, l))
+        result_queue.put((page, enriched))
+        task_queue.task_done()
+    client.close()
+
+def process_city(city_code, main_client, city_codes_count, city_index):
+    print(f"\n{'='*60}")
+    print(f"=== מתחיל עיר {city_code} ({city_index+1}/{city_codes_count}) ===")
+    print(f"{'='*60}")
+
+    known_ids, need_detail = get_targets(city_code)
+    print(f"  known: {len(known_ids)}, need_detail: {len(need_detail)}")
+
+    all_pages = []
+    page = 1
+    while True:
+        try:
+            result = main_client.call_tool("search_for_sale", {
+                "city": city_code, "page": page, "pageSize": 40
+            })
+        except Exception as e:
+            print(f"  עמוד {page} נכשל: {e}")
+            break
+        listings = result.get("listings", [])
+        listings = [l for l in listings if l.get("token")]
+        if not listings:
+            print(f"  עמוד {page}: ריק, סיום העיר")
+            break
+
+        for l in listings:
+            token = l.get("token")
+            l["_needs_enrich"] = (token not in known_ids) or (token in need_detail)
+
+        all_pages.append((page, listings))
+        need_count = sum(1 for l in listings if l["_needs_enrich"])
+        print(f"  עמוד {page}: {len(listings)} מודעות ({need_count} להעשרה)")
+        page += 1
+        time.sleep(2)
+
+    if not all_pages:
+        print(f"  אין מודעות בעיר {city_code}, מדלג")
+        return
+
+    total_listings = sum(len(l) for _, l in all_pages)
+    total_need = sum(sum(1 for x in lst if x["_needs_enrich"]) for _, lst in all_pages)
+    print(f"\n  סה\"כ {len(all_pages)} עמודים, {total_listings} מודעות ({total_need} להעשרה)")
+    print(f"  מתחיל עם {NUM_WORKERS} workers...")
+
+    task_queue = queue.Queue()
+    result_queue = queue.Queue()
+
+    workers = []
+    for i in range(NUM_WORKERS):
+        t = threading.Thread(target=worker, args=(i, task_queue, result_queue, MCP_SERVER_PATH))
+        t.start()
+        workers.append(t)
+
+    for page_data in all_pages:
+        task_queue.put(page_data)
+
+    all_listings = []
+    batch_num = 0
+    results_received = 0
+    total_pages = len(all_pages)
+
+    while results_received < total_pages:
+        page, enriched = result_queue.get()
+        all_listings.extend(enriched)
+        results_received += 1
+        print(f"  קיבלתי עמוד {page}: {len(enriched)} מודעות (סה\"כ: {len(all_listings)})")
+
+        while len(all_listings) >= BATCH_SIZE:
+            batch = all_listings[:BATCH_SIZE]
+            all_listings = all_listings[BATCH_SIZE:]
+            flush_batch(batch, batch_num, city_code)
+            batch_num += 1
+
+    if all_listings:
+        flush_batch(all_listings, batch_num, city_code)
+        batch_num += 1
+
+    for _ in range(NUM_WORKERS):
+        task_queue.put(None)
+    for t in workers:
+        t.join()
+
+    print(f"\n=== סיום עיר {city_code}: {batch_num} קבצים נשלחו ===")
+
+def main():
+    load_env()
+    os.makedirs(OUT_DIR, exist_ok=True)
+
+    print(f"מריץ מחשב מספר {MACHINE_ID + 1} (סורק חצי מהערים)...")
+    main_client = MCPClient(MCP_SERVER_PATH)
+    
+    all_cities = get_city_codes(main_client)
+    
+    # === פיצול הערים לפי המחשב ===
+    # מחשב 0 לוקח את הזוגיים (0, 2, 4...), מחשב 1 לוקח את האי-זוגיים (1, 3, 5...)
+    my_cities = [city for i, city in enumerate(all_cities) if i % 2 == MACHINE_ID]
+    
+    print(f"נמצאו {len(all_cities)} ערים סה\"כ. המחשב הזה יטפל ב-{len(my_cities)} ערים: {my_cities}")
+
+    for i, city_code in enumerate(my_cities):
+        try:
+            process_city(city_code, main_client, len(my_cities), i)
+        except Exception as e:
+            print(f"\n!!! שגיאה בעיר {city_code}: {e}")
+            print("ממשיך לעיר הבאה...")
+
+    main_client.close()
+    print(f"\n{'='*60}")
+    print(f"=== סיום! מחשב {MACHINE_ID + 1} סיים את כל הערים שלו ===")
+    print(f"{'='*60}")
+
+if __name__ == "__main__":
+    main()
