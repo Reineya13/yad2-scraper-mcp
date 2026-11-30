@@ -29,6 +29,8 @@ const CITY_CODES = [
   { code: '2600', area: '24', name: 'אילת', nameEn: 'Eilat' },
   { code: '7300', area: '91', name: 'נצרת', nameEn: 'Nazareth' },
   { code: '2400', area: '10', name: 'אור יהודה', nameEn: 'Or Yehuda' },
+  { code: '9400', area: '10', name: 'יהוד מונוסון', nameEn: 'Yehud-Monosson' },
+  { code: '8500', area: '51', name: 'רמלה', nameEn: 'Ramla' },
   { code: '8700', area: '42', name: 'רעננה', nameEn: 'Raanana' },
   { code: '6900', area: '42', name: 'כפר סבא', nameEn: 'Kfar Saba' },
   { code: '7100', area: '21', name: 'אשקלון', nameEn: 'Ashkelon' },
