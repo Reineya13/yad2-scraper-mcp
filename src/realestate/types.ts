@@ -88,6 +88,11 @@ export interface Yad2ApiItem {
   metaData?: Yad2ApiMetaData;
   searchText?: string;
   dateAdded?: string;
+  dates?: {
+    approvedAt?: string;
+    createdAt?: string;
+    updatedAt?: string;
+  };
   contactName?: string;
   contactPhone?: string;
   adType?: string;
